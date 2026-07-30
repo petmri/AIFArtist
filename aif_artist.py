@@ -21,7 +21,10 @@ from qtpy.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, Signal
 from qtpy.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
+    QDialog,
+    QDialogButtonBox,
     QFormLayout,
     QGridLayout,
     QGroupBox,
@@ -32,6 +35,7 @@ from qtpy.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QSlider,
+    QSplitter,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -43,9 +47,15 @@ from utils import quality_ultimate
 
 SOURCE_IMAGE_SUFFIXES = ("desc-hmc_DCE.nii", "desc-hmc_DCE.nii.gz")
 MASK_LABEL_VARIANTS = ("AIF", "aif")
-FLAG_REASON_OPTIONS = ("Poor AIF", "Missing baseline")
+FLAG_REASON_OPTIONS = ("Poor AIF", "Missing baseline", "Bad data")
 DEFAULT_2D_ORDER = (1, 2, 0)
 DEFAULT_OUTPUT_ROOT = Path("./derivatives/AIFArtist")
+DEFAULT_LABEL_NAME = "AIF"
+TUMOR_LABEL_NAME = "Tumor"
+AIF_LABEL_VALUES = (1, 2, 3, 4, 5)
+DEFAULT_FINAL_AIF_LABELS = (1,)
+TUMOR_LABEL_VALUE = 6
+STEADY_STATE_JSON_KEY = "SteadyStateEndTimeIndex"
 
 
 def normalize_2d_order(order: Sequence[int]) -> tuple[int, int, int]:
@@ -94,8 +104,12 @@ class SaveRequest:
     header: nib.Nifti1Header
     curve: np.ndarray
     mask_path: Path
+    tumor_mask: np.ndarray | None
+    tumor_mask_path: Path | None
+    selected_aif_labels: tuple[int, ...]
     tsv_path: Path
     json_path: Path
+    steady_state_end_index: int | None
     write_sidecars: bool = False
 
 
@@ -110,6 +124,7 @@ class LoadedRecord:
     display_to_source: np.ndarray
     default_frame: int
     existing_mask: np.ndarray | None
+    existing_steady_state_end_index: int | None
 
 
 class SaveTaskSignals(QObject):
@@ -187,12 +202,22 @@ class CurveCanvas(FigureCanvasQTAgg):
         self.setMinimumHeight(120)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.updateGeometry()
+        self._click_callback = None
+        self.mpl_connect("button_press_event", self._on_click)
+
+    def set_click_callback(self, callback) -> None:
+        self._click_callback = callback
+
+    def _on_click(self, event) -> None:
+        if self._click_callback is not None:
+            self._click_callback(event)
 
     def update_curve(
         self,
         curves: dict[int, np.ndarray] | None,
         curve_colors: dict[int, tuple[float, float, float, float]] | None = None,
         curve_labels: dict[int, str] | None = None,
+        steady_state_end_index: int | None = None,
         empty_message: str = "Paint an AIF ROI to preview the mean time curve.",
     ) -> None:
         self.axes.clear()
@@ -210,6 +235,7 @@ class CurveCanvas(FigureCanvasQTAgg):
                 transform=self.axes.transAxes,
             )
         else:
+            max_timepoint = 0
             for label_value, curve in sorted(curves.items()):
                 color = None if curve_colors is None else curve_colors.get(label_value)
                 label_text = (
@@ -218,6 +244,7 @@ class CurveCanvas(FigureCanvasQTAgg):
                     else curve_labels.get(label_value, f"Label {label_value}")
                 )
                 timepoints = np.arange(curve.size)
+                max_timepoint = max(max_timepoint, int(curve.size - 1))
                 self.axes.plot(
                     timepoints,
                     curve,
@@ -226,6 +253,16 @@ class CurveCanvas(FigureCanvasQTAgg):
                     label=label_text,
                 )
                 self.axes.scatter(timepoints, curve, s=18, color=color)
+            if steady_state_end_index is not None:
+                steady_state_index = int(np.clip(steady_state_end_index, 0, max_timepoint))
+                self.axes.axvline(
+                    x=steady_state_index,
+                    color="black",
+                    linestyle="--",
+                    linewidth=1.5,
+                    alpha=0.8,
+                    label=f"Steady state end ({steady_state_index})",
+                )
             self.axes.legend(loc="best")
         self.draw_idle()
 
@@ -238,8 +275,7 @@ def prepare_record_for_display(
     source_nifti = nib.load(str(record.image_path))
     display_nifti = nib.as_closest_canonical(source_nifti)
     data = np.asarray(display_nifti.get_fdata(dtype=np.float32), dtype=np.float32)
-    if data.ndim != 4:
-        raise ValueError(f"Expected 4D image for {record.image_path.name}, got shape {data.shape}.")
+    data = normalize_dynamic_image_data(data, record.image_path.name)
 
     spacing = extract_spatial_scale(display_nifti)
     intensity_bounds = compute_intensity_bounds(data)
@@ -250,15 +286,17 @@ def prepare_record_for_display(
     default_frame = infer_max_increase_frame(data)
 
     existing_mask = None
+    existing_steady_state_end_index: int | None = None
     mask_path = existing_mask_path_for_record(output_root, record, rater_name)
     if mask_path.exists():
-        mask = np.asarray(nib.load(str(mask_path)).get_fdata(), dtype=np.uint8)
+        mask = load_existing_roi_mask(mask_path)
         mask = reorient_spatial_array(mask, source_to_display)
         if mask.shape != data.shape[:3]:
             raise ValueError(
                 f"Existing ROI shape {mask.shape} does not match image shape {data.shape[:3]}."
             )
         existing_mask = np.asarray(mask, dtype=np.uint8)
+        existing_steady_state_end_index = load_steady_state_index_from_mask_path(mask_path)
 
     return LoadedRecord(
         record=record,
@@ -270,6 +308,7 @@ def prepare_record_for_display(
         display_to_source=display_to_source,
         default_frame=default_frame,
         existing_mask=existing_mask,
+        existing_steady_state_end_index=existing_steady_state_end_index,
     )
 
 
@@ -385,6 +424,8 @@ class AIFArtistWidget(QWidget):
         self._prefetched_record: LoadedRecord | None = None
         self.save_thread_pool = QThreadPool(self)
         self.pending_save_count = 0
+        self.final_aif_labels: set[int] = set(DEFAULT_FINAL_AIF_LABELS)
+        self.steady_state_end_index: int | None = None
         self.setMinimumWidth(0)
 
         self._curve_timer = QTimer(self)
@@ -407,8 +448,12 @@ class AIFArtistWidget(QWidget):
         self.load_record(self.current_index)
 
     def _build_ui(self) -> None:
+        root_layout = QVBoxLayout()
+        root_layout.setContentsMargins(10, 10, 10, 10)
+        root_layout.setSpacing(8)
+
         layout = QVBoxLayout()
-        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
         info_group = QGroupBox("Session")
@@ -417,7 +462,20 @@ class AIFArtistWidget(QWidget):
         self.rater_edit = QLineEdit(self.rater_name)
         self.rater_edit.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.rater_edit.editingFinished.connect(self._on_rater_changed)
-        self.position_label = QLabel("0 / 0")
+        self.queue_spinbox = QSpinBox()
+        self.queue_spinbox.setMinimum(1)
+        self.queue_spinbox.setMaximum(1)
+        self.queue_spinbox.setValue(1)
+        self.queue_spinbox.setKeyboardTracking(False)
+        self.queue_spinbox.editingFinished.connect(self._on_queue_number_edited)
+        self.queue_total_label = QLabel("/ 0")
+        queue_row = QHBoxLayout()
+        queue_row.setContentsMargins(0, 0, 0, 0)
+        queue_row.addWidget(self.queue_spinbox)
+        queue_row.addWidget(self.queue_total_label)
+        queue_row.addStretch(1)
+        queue_widget = QWidget()
+        queue_widget.setLayout(queue_row)
         self.file_label = QLabel("-")
         self.file_label.setWordWrap(True)
         self.file_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -426,12 +484,20 @@ class AIFArtistWidget(QWidget):
         self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.roi_summary_label = QLabel("0 voxels")
         info_layout.addRow("Rater", self.rater_edit)
-        info_layout.addRow("Queue", self.position_label)
+        info_layout.addRow("Queue", queue_widget)
         info_layout.addRow("Image", self.file_label)
         info_layout.addRow("Status", self.status_label)
         info_layout.addRow("ROI", self.roi_summary_label)
         info_group.setLayout(info_layout)
-        layout.addWidget(info_group)
+        self.info_group = info_group
+        self.info_toggle_button = QPushButton("Hide Session")
+        self.info_toggle_button.setCheckable(True)
+        self.info_toggle_button.setChecked(True)
+        self.info_toggle_button.toggled.connect(
+            lambda checked: self._toggle_section(self.info_group, self.info_toggle_button, "Session", checked)
+        )
+        layout.addWidget(self.info_toggle_button)
+        layout.addWidget(self.info_group)
 
         frame_group = QGroupBox("Display Frame")
         frame_layout = QVBoxLayout()
@@ -447,8 +513,22 @@ class AIFArtistWidget(QWidget):
         slider_row.addWidget(self.frame_slider)
         slider_row.addWidget(self.frame_spinbox)
         frame_layout.addLayout(slider_row)
+        self.label_type_combo = QComboBox()
+        for label_value in AIF_LABEL_VALUES:
+            self.label_type_combo.addItem(f"{DEFAULT_LABEL_NAME} {label_value}", label_value)
+        self.label_type_combo.addItem(f"{TUMOR_LABEL_NAME} {TUMOR_LABEL_VALUE}", TUMOR_LABEL_VALUE)
+        self.label_type_combo.currentIndexChanged.connect(self._on_label_type_changed)
+        frame_layout.addWidget(self.label_type_combo)
         frame_group.setLayout(frame_layout)
-        layout.addWidget(frame_group)
+        self.frame_group = frame_group
+        self.frame_toggle_button = QPushButton("Hide Display Frame")
+        self.frame_toggle_button.setCheckable(True)
+        self.frame_toggle_button.setChecked(True)
+        self.frame_toggle_button.toggled.connect(
+            lambda checked: self._toggle_section(self.frame_group, self.frame_toggle_button, "Display Frame", checked)
+        )
+        layout.addWidget(self.frame_toggle_button)
+        layout.addWidget(self.frame_group)
 
         window_group = QGroupBox("Window / Level")
         window_layout = QFormLayout()
@@ -482,9 +562,18 @@ class AIFArtistWidget(QWidget):
         window_layout.addRow("High", high_row)
         window_layout.addRow("Auto", self.window_auto_button)
         window_group.setLayout(window_layout)
-        layout.addWidget(window_group)
+        self.window_group = window_group
+        self.window_toggle_button = QPushButton("Hide Window / Level")
+        self.window_toggle_button.setCheckable(True)
+        self.window_toggle_button.setChecked(True)
+        self.window_toggle_button.toggled.connect(
+            lambda checked: self._toggle_section(self.window_group, self.window_toggle_button, "Window / Level", checked)
+        )
+        layout.addWidget(self.window_toggle_button)
+        layout.addWidget(self.window_group)
 
         self.curve_canvas = CurveCanvas()
+        self.curve_canvas.set_click_callback(self._on_curve_clicked)
         layout.addWidget(self.curve_canvas)
         self.show_first_normalized_checkbox = QCheckBox("Show first-point normalized graph")
         self.show_first_normalized_checkbox.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
@@ -506,6 +595,8 @@ class AIFArtistWidget(QWidget):
             title="ROI Signal Intensity (Normalized to Second Point)",
             y_label="Relative intensity",
         )
+        self.first_normalized_curve_canvas.set_click_callback(self._on_curve_clicked)
+        self.second_normalized_curve_canvas.set_click_callback(self._on_curve_clicked)
         self.second_normalized_curve_canvas.setVisible(False)
         layout.addWidget(self.second_normalized_curve_canvas)
 
@@ -542,7 +633,82 @@ class AIFArtistWidget(QWidget):
         layout.addWidget(self.save_button)
 
         layout.addStretch(1)
-        self.setLayout(layout)
+        root_layout.addLayout(layout)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setLayout(root_layout)
+
+    def _toggle_section(
+        self,
+        group_box: QGroupBox,
+        button: QPushButton,
+        title: str,
+        checked: bool,
+    ) -> None:
+        group_box.setVisible(checked)
+        button.setText(f"Hide {title}" if checked else f"Show {title}")
+
+    def _on_label_type_changed(self, index: int) -> None:
+        if self.labels_layer is None:
+            return
+        label_value = self.label_type_combo.itemData(index)
+        if label_value is None:
+            return
+        self.labels_layer.selected_label = int(label_value)
+
+    def _prompt_final_aif_labels_for_save(self, available_labels: Sequence[int]) -> tuple[int, ...] | None:
+        normalized_labels = tuple(sorted({int(value) for value in available_labels if int(value) in AIF_LABEL_VALUES}))
+        if not normalized_labels:
+            return None
+        if len(normalized_labels) == 1:
+            selected_labels = (normalized_labels[0],)
+            self.final_aif_labels = set(selected_labels)
+            return selected_labels
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Select final AIF label(s)")
+        dialog.setModal(True)
+
+        layout = QVBoxLayout(dialog)
+        prompt_label = QLabel("Choose one or more AIF ROI labels to save as the final AIF mask.")
+        prompt_label.setWordWrap(True)
+        layout.addWidget(prompt_label)
+
+        checkbox_map: dict[int, QCheckBox] = {}
+        previously_selected = set(self.final_aif_labels).intersection(normalized_labels)
+        for index, label_value in enumerate(normalized_labels):
+            checkbox = QCheckBox(f"{DEFAULT_LABEL_NAME} {label_value}")
+            checkbox.setChecked(label_value in previously_selected or (not previously_selected and index == 0))
+            checkbox_map[label_value] = checkbox
+            layout.addWidget(checkbox)
+
+        button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        button_box.accepted.connect(dialog.accept)
+        button_box.rejected.connect(dialog.reject)
+        layout.addWidget(button_box)
+
+        while True:
+            if dialog.exec() != QDialog.Accepted:
+                return None
+            selected_labels = tuple(
+                label_value for label_value, checkbox in checkbox_map.items() if checkbox.isChecked()
+            )
+            if selected_labels:
+                self.final_aif_labels = set(selected_labels)
+                return tuple(sorted(selected_labels))
+            QMessageBox.warning(self, "AIFArtist", "Select at least one AIF label to save.")
+
+    def _on_curve_clicked(self, event) -> None:
+        if self.current_data is None:
+            return
+        if event.inaxes is None or event.xdata is None:
+            return
+        frame_count = int(self.current_data.shape[-1])
+        if frame_count <= 0:
+            return
+        clicked_index = int(np.clip(np.rint(event.xdata), 0, frame_count - 1))
+        self.steady_state_end_index = clicked_index
+        self._set_status(f"Steady state end set to timepoint {clicked_index}.")
+        self._refresh_curve()
 
     def _jump_to_first_unsaved(self, requested_index: int) -> None:
         if not self.records:
@@ -619,6 +785,7 @@ class AIFArtistWidget(QWidget):
             self.save_button,
             self.frame_slider,
             self.frame_spinbox,
+            self.queue_spinbox,
         ):
             widget.setEnabled(not is_loading)
         if self.labels_layer is not None:
@@ -640,7 +807,11 @@ class AIFArtistWidget(QWidget):
         self.current_image = None
         self.current_data = None
         self.current_curve = None
-        self.position_label.setText("0 / 0")
+        self.queue_spinbox.blockSignals(True)
+        self.queue_spinbox.setMaximum(1)
+        self.queue_spinbox.setValue(1)
+        self.queue_spinbox.blockSignals(False)
+        self.queue_total_label.setText("/ 0")
         self.file_label.setText("-")
         self.roi_summary_label.setText("0 voxels")
         self.curve_canvas.update_curve(None)
@@ -677,6 +848,11 @@ class AIFArtistWidget(QWidget):
         self.current_intensity_bounds = loaded_record.intensity_bounds
         self.current_ornt_source_to_display = loaded_record.source_to_display
         self.current_ornt_display_to_source = loaded_record.display_to_source
+        self.steady_state_end_index = loaded_record.existing_steady_state_end_index
+        if self.steady_state_end_index is not None:
+            self.steady_state_end_index = int(
+                np.clip(self.steady_state_end_index, 0, data.shape[-1] - 1)
+            )
 
         frame_count = data.shape[-1]
         default_frame = loaded_record.default_frame
@@ -741,10 +917,15 @@ class AIFArtistWidget(QWidget):
         if loaded_record.existing_mask is not None:
             self.labels_layer.data = np.asarray(loaded_record.existing_mask, dtype=np.uint8)
         self.labels_layer.visible = True
+        self._on_label_type_changed(self.label_type_combo.currentIndex())
 
         self.viewer.dims.ndisplay = 3
         self._apply_default_view(reset_camera=True)
-        self.position_label.setText(f"{self.current_index + 1} / {len(self.records)}")
+        self.queue_spinbox.blockSignals(True)
+        self.queue_spinbox.setMaximum(max(len(self.records), 1))
+        self.queue_spinbox.setValue(self.current_index + 1)
+        self.queue_spinbox.blockSignals(False)
+        self.queue_total_label.setText(f"/ {len(self.records)}")
         self.file_label.setText(str(record.image_path))
         self._set_status(
             f"Loaded frame {default_frame} with the largest increase in average signal intensity, "
@@ -1002,7 +1183,7 @@ class AIFArtistWidget(QWidget):
 
         if self.viewer.dims.ndisplay == 2:
             if not self.has_entered_2d_view:
-                self.current_2d_order = DEFAULT_2D_ORDER
+                self.current_2d_order = self._suggest_initial_2d_order()
             self.current_2d_order = normalize_2d_order(self.current_2d_order)
             hidden_axis = self.current_2d_order[0]
             default_slice_index = self.current_data.shape[hidden_axis] // 2
@@ -1025,6 +1206,23 @@ class AIFArtistWidget(QWidget):
             self.viewer.reset_view()
             self.viewer.camera.set_view_direction((0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
         self._sync_roi_interaction_mode()
+
+    def _suggest_initial_2d_order(self) -> tuple[int, int, int]:
+        if self.current_data is None:
+            return DEFAULT_2D_ORDER
+
+        shape = self.current_data.shape[:3]
+        spacing = self.current_spacing
+        in_plane_resolution = {
+            axis: float(spacing[(axis + 1) % 3] * spacing[(axis + 2) % 3])
+            for axis in range(3)
+        }
+        best_hidden_axis = min(
+            range(3),
+            key=lambda axis: (in_plane_resolution[axis], int(shape[axis]), axis),
+        )
+        visible_axes = [axis for axis in range(3) if axis != best_hidden_axis]
+        return (best_hidden_axis, visible_axes[0], visible_axes[1])
 
     def _sync_roi_interaction_mode(self) -> None:
         if self.labels_layer is None:
@@ -1070,7 +1268,7 @@ class AIFArtistWidget(QWidget):
             self._set_status("Loaded image.")
             return
         try:
-            mask = np.asarray(nib.load(str(mask_path)).get_fdata(), dtype=np.uint8)
+            mask = load_existing_roi_mask(mask_path)
         except Exception as exc:
             self._show_error(f"Failed to load existing ROI: {exc}")
             return
@@ -1081,6 +1279,12 @@ class AIFArtistWidget(QWidget):
             )
             return
         self.labels_layer.data = np.asarray(mask, dtype=np.uint8)
+        self.steady_state_end_index = load_steady_state_index_from_mask_path(mask_path)
+        if self.current_data is not None and self.steady_state_end_index is not None:
+            self.steady_state_end_index = int(
+                np.clip(self.steady_state_end_index, 0, self.current_data.shape[-1] - 1)
+            )
+        self._refresh_curve()
         self._set_status("Loaded existing ROI for this rater.")
 
     def _refresh_curve(self) -> None:
@@ -1102,34 +1306,56 @@ class AIFArtistWidget(QWidget):
             self.second_normalized_curve_canvas.update_curve(None)
             return
 
-        roi_matrix = self.current_data[mask]
-        self.current_curve = roi_matrix.mean(axis=0)
+        selected_label_values = tuple(sorted(self.final_aif_labels))
+        selected_mask = np.asarray(np.isin(label_data, selected_label_values), dtype=bool)
+        if np.any(selected_mask):
+            roi_matrix = self.current_data[selected_mask]
+            self.current_curve = roi_matrix.mean(axis=0)
+        else:
+            self.current_curve = None
+
         label_curves: dict[int, np.ndarray] = {}
         label_curve_colors: dict[int, tuple[float, float, float, float]] = {}
         label_curve_labels: dict[int, str] = {}
-        for label_value in sorted(int(value) for value in np.unique(label_data) if value > 0):
+        for label_value in sorted(int(value) for value in np.unique(label_data) if value in AIF_LABEL_VALUES):
             label_mask = label_data == label_value
             if not np.any(label_mask):
                 continue
             label_curves[label_value] = self.current_data[label_mask].mean(axis=0)
             label_quality = float(quality_ultimate(label_curves[label_value]))
-            label_curve_labels[label_value] = f"Label {label_value} (AIFitness {label_quality:.1f})"
+            selected_suffix = " [selected]" if label_value in self.final_aif_labels else ""
+            label_curve_labels[label_value] = (
+                f"{DEFAULT_LABEL_NAME} {label_value}{selected_suffix} (AIFitness {label_quality:.1f})"
+            )
             label_color = self.labels_layer.get_color(label_value)
             if label_color is not None:
                 label_curve_colors[label_value] = tuple(float(channel) for channel in label_color)
-        self.curve_canvas.update_curve(label_curves, label_curve_colors, label_curve_labels)
+        if not label_curves:
+            self.current_curve = None
+        self.curve_canvas.update_curve(
+            label_curves,
+            label_curve_colors,
+            label_curve_labels,
+            steady_state_end_index=self.steady_state_end_index,
+            empty_message=(
+                "Paint AIF labels 1-5 to preview curves. "
+                f"Tumor label {TUMOR_LABEL_VALUE} is excluded from graphing."
+            ),
+        )
         first_point_curves = normalize_curves_to_point(label_curves, 0)
         second_point_curves = normalize_curves_to_point(label_curves, 1)
         self.first_normalized_curve_canvas.update_curve(
             first_point_curves,
             label_curve_colors,
             label_curve_labels,
+            steady_state_end_index=self.steady_state_end_index,
             empty_message="Normalization to the first point is unavailable for the current labels.",
         )
         self.second_normalized_curve_canvas.update_curve(
             second_point_curves,
             label_curve_colors,
             label_curve_labels,
+            steady_state_end_index=self.steady_state_end_index,
             empty_message="Normalization to the second point is unavailable for the current labels.",
         )
 
@@ -1151,6 +1377,18 @@ class AIFArtistWidget(QWidget):
             self._set_status("Reached the last image.")
             return
         self.load_record(self.current_index + 1)
+
+    def _on_queue_number_edited(self) -> None:
+        if not self.records:
+            self._set_status("No input images found.")
+            return
+
+        requested_queue_number = int(self.queue_spinbox.value())
+        target_index = int(np.clip(requested_queue_number - 1, 0, len(self.records) - 1))
+        if target_index == self.current_index:
+            self._set_status(f"Already at image {requested_queue_number}.")
+            return
+        self.load_record(target_index)
 
     def flag_current_and_advance(self) -> None:
         if self.current_record is None:
@@ -1189,11 +1427,29 @@ class AIFArtistWidget(QWidget):
         if self.current_record is None or self.current_image is None or self.labels_layer is None:
             return
 
-        display_mask = np.asarray(self.labels_layer.data > 0, dtype=np.uint8)
+        label_data = np.asarray(self.labels_layer.data, dtype=np.uint8)
+        available_aif_labels = tuple(
+            sorted(int(value) for value in np.unique(label_data) if int(value) in AIF_LABEL_VALUES)
+        )
+        if not available_aif_labels:
+            self._show_error("Draw at least one voxel in an AIF label (1-5) before saving.")
+            return
+
+        selected_label_values = self._prompt_final_aif_labels_for_save(available_aif_labels)
+        if selected_label_values is None:
+            self._set_status("Save cancelled.")
+            return
+
+        display_mask = np.asarray(np.isin(label_data, selected_label_values), dtype=np.uint8)
+        display_tumor_mask = np.asarray(label_data == TUMOR_LABEL_VALUE, dtype=np.uint8)
         mask = reorient_spatial_array(display_mask, self.current_ornt_display_to_source)
+        tumor_mask = reorient_spatial_array(display_tumor_mask, self.current_ornt_display_to_source)
         voxel_count = int(mask.sum())
         if voxel_count == 0:
-            self._show_error("Draw at least one voxel before saving.")
+            selected_label_text = ", ".join(str(value) for value in selected_label_values)
+            self._show_error(
+                f"Draw at least one voxel in the selected AIF labels ({selected_label_text}) before saving."
+            )
             return
 
         curve = self.current_curve
@@ -1205,6 +1461,7 @@ class AIFArtistWidget(QWidget):
             return
 
         mask_path = self.mask_path_for(self.current_record)
+        tumor_mask_path = self.tumor_mask_path_for(self.current_record)
         tsv_path = self.timeseries_path_for(self.current_record)
         json_path = self.metadata_path_for(self.current_record)
         save_request = SaveRequest(
@@ -1217,8 +1474,12 @@ class AIFArtistWidget(QWidget):
             header=self.current_image.header.copy(),
             curve=np.asarray(curve, dtype=np.float32).copy(),
             mask_path=mask_path,
+            tumor_mask=np.asarray(tumor_mask, dtype=np.uint8).copy(),
+            tumor_mask_path=tumor_mask_path,
+            selected_aif_labels=selected_label_values,
             tsv_path=tsv_path,
             json_path=json_path,
+            steady_state_end_index=self.steady_state_end_index,
             write_sidecars=self.write_sidecars,
         )
         self._queue_background_save(save_request)
@@ -1271,17 +1532,32 @@ class AIFArtistWidget(QWidget):
         return path / "dce"
 
     def output_stem_for(self, record: ImageRecord) -> str:
-        parts = [record.entity_stem, f"desc-rater{self.rater_name}", "label-AIF"]
+        parts = [output_entity_stem(record.entity_stem)]
+        rater_fragment = rater_stem_fragment(self.rater_name)
+        if rater_fragment:
+            parts.append(rater_fragment)
+        parts.append("label-AIF")
+        return "_".join(parts)
+
+    def tumor_output_stem_for(self, record: ImageRecord) -> str:
+        parts = [output_entity_stem(record.entity_stem)]
+        rater_fragment = rater_stem_fragment(self.rater_name)
+        if rater_fragment:
+            parts.append(rater_fragment)
+        parts.append("label-Tumor")
         return "_".join(parts)
 
     def mask_path_for(self, record: ImageRecord) -> Path:
         return self.output_directory_for(record) / f"{self.output_stem_for(record)}_mask.nii.gz"
 
+    def tumor_mask_path_for(self, record: ImageRecord) -> Path:
+        return self.output_directory_for(record) / f"{self.tumor_output_stem_for(record)}_mask.nii.gz"
+
     def timeseries_path_for(self, record: ImageRecord) -> Path:
-        return self.output_directory_for(record) / f"{self.output_stem_for(record)}_timeseries.tsv"
+        return self.output_directory_for(record) / f"{self.output_stem_for(record)}_mask.tsv"
 
     def metadata_path_for(self, record: ImageRecord) -> Path:
-        return self.output_directory_for(record) / f"{self.output_stem_for(record)}_timeseries.json"
+        return self.output_directory_for(record) / f"{self.output_stem_for(record)}_mask.json"
 
     def _show_error(self, message: str) -> None:
         self._set_status(message)
@@ -1291,6 +1567,13 @@ class AIFArtistWidget(QWidget):
 def sanitize_label(value: str) -> str:
     cleaned = "".join(char for char in value.strip() if char.isalnum())
     return cleaned or "anon"
+
+
+def rater_stem_fragment(rater_name: str) -> str:
+    cleaned = sanitize_label(rater_name) if rater_name.strip() else ""
+    if not cleaned or cleaned == "anon":
+        return ""
+    return f"desc-rater{cleaned}"
 
 
 def infer_max_increase_frame(data: np.ndarray) -> int:
@@ -1354,6 +1637,54 @@ def normalize_curves_to_point(
     return normalized_curves
 
 
+def load_existing_roi_mask(mask_path: Path) -> np.ndarray:
+    mask = np.asarray(nib.load(str(mask_path)).get_fdata(), dtype=np.uint8)
+    mask = normalize_spatial_mask_data(mask, mask_path.name)
+    mask_name = mask_path.name.casefold()
+    if "label-aif" in mask_name:
+        mask = np.where(mask > 1, 1, mask).astype(np.uint8, copy=False)
+    return mask
+
+
+def normalize_dynamic_image_data(data: np.ndarray, image_name: str) -> np.ndarray:
+    squeezed = np.squeeze(data)
+    if squeezed.ndim == 3:
+        return np.asarray(squeezed[..., np.newaxis], dtype=np.float32)
+    if squeezed.ndim == 4:
+        return np.asarray(squeezed, dtype=np.float32)
+    raise ValueError(
+        f"Expected 3D/4D image for {image_name} after squeezing singleton dims, got shape {squeezed.shape}."
+    )
+
+
+def normalize_spatial_mask_data(mask: np.ndarray, mask_name: str) -> np.ndarray:
+    squeezed = np.squeeze(mask)
+    if squeezed.ndim != 3:
+        raise ValueError(
+            f"Expected 3D mask for {mask_name} after squeezing singleton dims, got shape {squeezed.shape}."
+        )
+    return np.asarray(squeezed, dtype=np.uint8)
+
+
+def load_steady_state_index_from_mask_path(mask_path: Path) -> int | None:
+    metadata_path = mask_path.with_name(mask_path.name.replace("_mask.nii.gz", "_mask.json"))
+    if not metadata_path.exists():
+        return None
+
+    try:
+        metadata = json.loads(metadata_path.read_text())
+    except Exception:
+        return None
+
+    value = metadata.get(STEADY_STATE_JSON_KEY)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def write_aif_outputs(request: SaveRequest) -> None:
     request.mask_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -1363,7 +1694,32 @@ def write_aif_outputs(request: SaveRequest) -> None:
     mask_image = nib.Nifti1Image(request.mask, affine=request.affine, header=mask_header)
     nib.save(mask_image, str(request.mask_path))
 
+    if request.tumor_mask is not None and request.tumor_mask_path is not None and int(request.tumor_mask.sum()) > 0:
+        tumor_header = request.header.copy()
+        tumor_header.set_data_dtype(np.uint8)
+        tumor_header.set_data_shape(request.tumor_mask.shape)
+        tumor_image = nib.Nifti1Image(request.tumor_mask, affine=request.affine, header=tumor_header)
+        nib.save(tumor_image, str(request.tumor_mask_path))
+
+    metadata = {
+        "InputImage": request.image_path,
+        "ManualRater": request.rater_name,
+        "ROIVoxelCount": int(request.mask.sum()),
+        "SelectedAIFLabels": [int(value) for value in request.selected_aif_labels],
+        "ImageShape": list(request.image_shape),
+        "MaskFile": request.mask_path.name,
+        "Created": datetime.now(timezone.utc).isoformat(),
+        "SoftwareName": "AIFArtist",
+        "SoftwareVersion": "0.1.0",
+        STEADY_STATE_JSON_KEY: None if request.steady_state_end_index is None else int(request.steady_state_end_index),
+    }
+    if request.tumor_mask is not None and request.tumor_mask_path is not None:
+        metadata["TumorROIVoxelCount"] = int(request.tumor_mask.sum())
+        if int(request.tumor_mask.sum()) > 0:
+            metadata["TumorMaskFile"] = request.tumor_mask_path.name
+
     if not request.write_sidecars:
+        request.json_path.write_text(json.dumps(metadata, indent=2) + "\n")
         return
 
     curve_table = pd.DataFrame(
@@ -1374,17 +1730,7 @@ def write_aif_outputs(request: SaveRequest) -> None:
     )
     curve_table.to_csv(request.tsv_path, sep="\t", index=False)
 
-    metadata = {
-        "InputImage": request.image_path,
-        "ManualRater": request.rater_name,
-        "ROIVoxelCount": int(request.mask.sum()),
-        "ImageShape": list(request.image_shape),
-        "MaskFile": request.mask_path.name,
-        "CurveFile": request.tsv_path.name,
-        "Created": datetime.now(timezone.utc).isoformat(),
-        "SoftwareName": "AIFArtist",
-        "SoftwareVersion": "0.1.0",
-    }
+    metadata["CurveFile"] = request.tsv_path.name
     request.json_path.write_text(json.dumps(metadata, indent=2) + "\n")
 
 
@@ -1443,6 +1789,18 @@ def extract_entity_stem(stem: str) -> str:
     return stem
 
 
+def output_entity_stem(entity_stem: str) -> str:
+    # Do not carry source desc-hmc into derivative output names.
+    filtered_tokens = [
+        token
+        for token in entity_stem.split("_")
+        if token and token.casefold() != "desc-hmc"
+    ]
+    if filtered_tokens:
+        return "_".join(filtered_tokens)
+    return entity_stem
+
+
 def infer_datatype(path: Path) -> str:
     known_datatypes = {
         "anat",
@@ -1470,7 +1828,11 @@ def output_directory_for(output_root: Path, record: ImageRecord) -> Path:
 
 
 def output_stem_for(record: ImageRecord, rater_name: str) -> str:
-    parts = [record.entity_stem, f"desc-rater{sanitize_label(rater_name)}", "label-AIF"]
+    parts = [output_entity_stem(record.entity_stem)]
+    rater_fragment = rater_stem_fragment(rater_name)
+    if rater_fragment:
+        parts.append(rater_fragment)
+    parts.append("label-AIF")
     return "_".join(parts)
 
 
@@ -1479,7 +1841,10 @@ def mask_path_for_record(output_root: Path, record: ImageRecord, rater_name: str
 
 
 def flagged_csv_path_for(output_root: Path, rater_name: str) -> Path:
-    return output_root / f"desc-rater{sanitize_label(rater_name)}_flags.csv"
+    rater_fragment = rater_stem_fragment(rater_name)
+    if not rater_fragment:
+        return output_root / "flags.csv"
+    return output_root / f"{rater_fragment}_flags.csv"
 
 
 def load_flagged_image_paths(output_root: Path, rater_name: str) -> set[str]:
@@ -1510,10 +1875,13 @@ def append_flagged_record(output_root: Path, record: ImageRecord, rater_name: st
 
 def mask_path_variants_for_record(output_root: Path, record: ImageRecord, rater_name: str) -> tuple[Path, ...]:
     output_directory = output_directory_for(output_root, record)
-    sanitized_rater = sanitize_label(rater_name)
+    rater_fragment = rater_stem_fragment(rater_name)
+    stem_parts = [record.entity_stem]
+    if rater_fragment:
+        stem_parts.append(rater_fragment)
     return tuple(
         output_directory
-        / f"{'_'.join((record.entity_stem, f'desc-rater{sanitized_rater}', f'label-{label_variant}'))}_mask.nii.gz"
+        / f"{'_'.join(stem_parts + [f'label-{label_variant}'])}_mask.nii.gz"
         for label_variant in MASK_LABEL_VARIANTS
     )
 
@@ -1625,15 +1993,29 @@ def infer_output_root(records: Sequence[ImageRecord], requested_output_root: str
 
 
 def ask_for_rater_name(initial_value: str | None = None) -> str:
-    value, accepted = QInputDialog.getText(
-        None,
-        "AIFArtist",
-        "Enter the rater name or initials used in output files:",
-        text=initial_value or "",
-    )
-    if not accepted:
+    dialog = QDialog()
+    dialog.setWindowTitle("AIFArtist")
+    dialog.setModal(True)
+
+    layout = QVBoxLayout(dialog)
+    prompt_label = QLabel("Enter the rater name or initials used in output files:")
+    prompt_label.setWordWrap(True)
+    layout.addWidget(prompt_label)
+
+    rater_edit = QLineEdit(initial_value or "")
+    layout.addWidget(rater_edit)
+
+    button_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+    button_box.accepted.connect(dialog.accept)
+    button_box.rejected.connect(dialog.reject)
+    layout.addWidget(button_box)
+
+    rater_edit.selectAll()
+    rater_edit.setFocus()
+
+    if dialog.exec() != QDialog.Accepted:
         raise SystemExit(1)
-    return sanitize_label(value)
+    return rater_edit.text().strip()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1689,7 +2071,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not records:
         parser.error("No 4D desc-hmc_DCE.nii[.gz] files found in the provided inputs.")
 
-    rater_name = sanitize_label(args.rater) if args.rater else ask_for_rater_name(args.rater)
+    rater_name = args.rater.strip() if args.rater else ask_for_rater_name(args.rater)
     output_root = infer_output_root(records, args.output_root)
     records = filter_completed_records(records, output_root, rater_name, args.include_completed)
     if not records:
@@ -1719,6 +2101,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         menu=viewer.window.window_menu,
     )
     dock_widget.setMinimumWidth(0)
+    root_widget = viewer.window._qt_window.centralWidget()
+    if isinstance(root_widget, QSplitter):
+        root_widget.setChildrenCollapsible(True)
+        for index in range(root_widget.count()):
+            child = root_widget.widget(index)
+            if child is not None:
+                child.setMinimumWidth(0)
+        root_widget.setCollapsible(0, True)
+        root_widget.setCollapsible(1, False)
+        root_widget.setStretchFactor(0, 3)
+        root_widget.setStretchFactor(1, 2)
+        root_widget.setSizes([880, 560])
 
     napari.run()
     return 0

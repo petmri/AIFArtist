@@ -65,8 +65,8 @@ By default, outputs are written under `./derivatives/AIFArtist`. For each annota
 
 If `--write-sidecars` is provided, the tool also writes:
 
-- `*_desc-raterXX_label-AIF_timeseries.tsv`: mean signal over time within the ROI.
-- `*_desc-raterXX_label-AIF_timeseries.json`: metadata including rater, source image, shape, and voxel count.
+- `*_desc-raterXX_label-AIF_mask.tsv`: mean signal over time within the ROI.
+- `*_desc-raterXX_label-AIF_mask.json`: metadata including rater, source image, shape, and voxel count.
 
 The derivative root also gets a `dataset_description.json` file.
 
