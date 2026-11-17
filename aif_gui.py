@@ -323,7 +323,9 @@ class AIFArtistWidget(QWidget):
         self._prefetch_request_id = 0
         self._prefetched_index: int | None = None
         self._prefetched_record: LoadedRecord | None = None
-        self.save_thread_pool = QThreadPool(self)
+        # Deliberately unparented: a child pool would be deleted with this dock widget when the
+        # napari window closes, before run_artist() can wait on it for pending saves.
+        self.save_thread_pool = QThreadPool()
         self.pending_save_count = 0
         self.final_aif_labels: set[int] = set(DEFAULT_FINAL_AIF_LABELS)
         self.steady_state_end_index: int | None = None
