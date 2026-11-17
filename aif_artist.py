@@ -31,7 +31,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--output-root",
-        help="Directory for BIDS-style derivative outputs. Defaults near the input dataset.",
+        help="Directory for BIDS-style derivative outputs. Defaults to ./derivatives/AIFArtist (relative to the current directory).",
     )
     parser.add_argument(
         "--rater",

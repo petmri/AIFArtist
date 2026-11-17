@@ -30,11 +30,15 @@ from aif_core import (
     SaveRequest, TUMOR_LABEL_NAME, TUMOR_LABEL_VALUE, append_flagged_record,
     compute_auto_contrast_limits, compute_window_control_range,
     existing_mask_path_for_record, load_existing_roi_mask,
-    load_steady_state_index_from_mask_path, normalize_2d_order,
+    load_steady_state_index_from_mask_path, merge_existing_tumor_mask, normalize_2d_order,
     normalize_curves_to_point, output_directory_for, output_stem_for,
-    output_stem_for_label, prepare_record_for_display, reorient_spatial_array,
-    sanitize_label, write_aif_outputs,
+    prepare_record_for_display, reorient_spatial_array,
+    sanitize_label, tumor_mask_path_for_record, write_aif_outputs,
 )
+
+# Labels-layer modes a rater can pick for drawing in 2D; remembered across image loads
+# and 2D/3D switches so e.g. the polygon tool stays selected.
+DRAWING_MODES_2D = ("paint", "polygon", "fill", "erase")
 from utils import quality_ultimate
 
 
@@ -259,9 +263,12 @@ def aifartist_right_click_erase(viewer: napari.Viewer, event):
         return
     if viewer.layers.selection.active is not widget.labels_layer:
         return
+    if widget.labels_layer.mode == "polygon":
+        # In polygon mode napari uses right-click to remove the last vertex.
+        return
 
     previous_mode = widget.labels_layer.mode
-    widget.labels_layer.mode = "erase"
+    widget._set_labels_mode("erase")
     event.handled = True
     yield
 
@@ -271,7 +278,7 @@ def aifartist_right_click_erase(viewer: napari.Viewer, event):
 
     if widget.labels_layer is not None:
         if viewer.dims.ndisplay == 2:
-            widget.labels_layer.mode = previous_mode
+            widget._set_labels_mode(previous_mode)
         else:
             widget._sync_roi_interaction_mode()
 
@@ -320,6 +327,8 @@ class AIFArtistWidget(QWidget):
         self.pending_save_count = 0
         self.final_aif_labels: set[int] = set(DEFAULT_FINAL_AIF_LABELS)
         self.steady_state_end_index: int | None = None
+        self.preferred_2d_mode = "paint"
+        self._setting_labels_mode = False
         self.setMinimumWidth(0)
 
         self._curve_timer = QTimer(self)
@@ -674,16 +683,46 @@ class AIFArtistWidget(QWidget):
         if not new_name:
             self.rater_edit.setText(self.rater_name)
             return
+        if new_name == self.rater_name:
+            return
         self.rater_name = new_name
         self.rater_edit.setText(new_name)
+        # The prefetched image carries the previous rater's saved mask; discard it.
+        self._clear_prefetch_state()
         if self.current_record is not None:
-            self._set_status("Updated rater label.")
-            self._load_existing_mask()
+            if not self._load_existing_mask() and self.labels_layer is not None:
+                # Don't leave the previous rater's ROI on screen for the new rater.
+                self.labels_layer.data = np.zeros_like(self.labels_layer.data, dtype=np.uint8)
+                self.steady_state_end_index = None
+                self._refresh_curve()
+            self._request_prefetch(self.current_index + 1)
+        self._set_status(
+            f"Rater changed to {new_name}. Outputs now save under this rater; the queue still "
+            "reflects the completed/flagged images of the rater set at launch."
+        )
 
     def _bind_label_events(self) -> None:
         assert self.labels_layer is not None
         for event_name in ("paint", "set_data", "labels_update", "data"):
             getattr(self.labels_layer.events, event_name).connect(self._queue_curve_refresh)
+        self.labels_layer.events.mode.connect(self._on_labels_mode_changed)
+
+    def _set_labels_mode(self, mode: str) -> None:
+        """Change the labels mode without treating it as the rater's own tool choice."""
+        if self.labels_layer is None:
+            return
+        self._setting_labels_mode = True
+        try:
+            self.labels_layer.mode = mode
+        finally:
+            self._setting_labels_mode = False
+
+    def _on_labels_mode_changed(self, event=None) -> None:
+        if self._setting_labels_mode or self.labels_layer is None or self.viewer.dims.ndisplay != 2:
+            return
+        mode = str(self.labels_layer.mode)
+        if mode in DRAWING_MODES_2D:
+            self.preferred_2d_mode = mode
 
     def _queue_curve_refresh(self, event=None) -> None:
         self._curve_timer.start()
@@ -712,7 +751,7 @@ class AIFArtistWidget(QWidget):
         if self.labels_layer is not None:
             self.labels_layer.editable = not is_loading
             if is_loading:
-                self.labels_layer.mode = "pan_zoom"
+                self._set_labels_mode("pan_zoom")
             else:
                 self._sync_roi_interaction_mode()
 
@@ -1156,9 +1195,9 @@ class AIFArtistWidget(QWidget):
         self.labels_layer.visible = True
         self.viewer.layers.selection.active = self.labels_layer
         if self.viewer.dims.ndisplay == 2:
-            self.labels_layer.mode = "paint"
+            self._set_labels_mode(self.preferred_2d_mode)
         else:
-            self.labels_layer.mode = "pan_zoom"
+            self._set_labels_mode("pan_zoom")
 
     def load_record(self, index: int) -> None:
         if not self.records:
@@ -1180,9 +1219,13 @@ class AIFArtistWidget(QWidget):
             return
         self._apply_loaded_record(target_index, loaded_record)
 
-    def _load_existing_mask(self) -> None:
+    def _load_existing_mask(self) -> bool:
+        """Load the current rater's saved ROI (and tumor ROI) for the current image.
+
+        Returns True if a saved ROI was found and loaded.
+        """
         if self.labels_layer is None or self.current_record is None:
-            return
+            return False
         mask_path = existing_mask_path_for_record(
             self.output_root,
             self.current_record,
@@ -1190,18 +1233,22 @@ class AIFArtistWidget(QWidget):
         )
         if not mask_path.exists():
             self._set_status("Loaded image.")
-            return
+            return False
         try:
             mask = load_existing_roi_mask(mask_path)
+            mask = reorient_spatial_array(mask, self.current_ornt_source_to_display)
+            if self.current_data is not None and mask.shape != self.current_data.shape[:3]:
+                raise ValueError(
+                    f"Existing ROI shape {mask.shape} does not match image shape {self.current_data.shape[:3]}."
+                )
+            mask = merge_existing_tumor_mask(
+                np.asarray(mask, dtype=np.uint8),
+                tumor_mask_path_for_record(self.output_root, self.current_record, self.rater_name),
+                self.current_ornt_source_to_display,
+            )
         except Exception as exc:
             self._show_error(f"Failed to load existing ROI: {exc}")
-            return
-        mask = reorient_spatial_array(mask, self.current_ornt_source_to_display)
-        if self.current_data is not None and mask.shape != self.current_data.shape[:3]:
-            self._show_error(
-                f"Existing ROI shape {mask.shape} does not match image shape {self.current_data.shape[:3]}."
-            )
-            return
+            return False
         self.labels_layer.data = np.asarray(mask, dtype=np.uint8)
         self.steady_state_end_index = load_steady_state_index_from_mask_path(mask_path)
         if self.current_data is not None and self.steady_state_end_index is not None:
@@ -1210,6 +1257,7 @@ class AIFArtistWidget(QWidget):
             )
         self._refresh_curve()
         self._set_status("Loaded existing ROI for this rater.")
+        return True
 
     def _refresh_curve(self) -> None:
         if self.current_data is None or self.labels_layer is None:
@@ -1372,13 +1420,13 @@ class AIFArtistWidget(QWidget):
             )
             return
 
-        curve = self.current_curve
-        if curve is None:
-            self._refresh_curve()
-            curve = self.current_curve
-        if curve is None:
+        # Compute the curve from the exact labels being saved. self.current_curve reflects the
+        # selection from before the dialog (possibly from the previous image), so it can be stale.
+        curve = self.current_data[display_mask.astype(bool)].mean(axis=0) if self.current_data is not None else None
+        if curve is None or not np.all(np.isfinite(curve)):
             self._show_error("Could not compute the AIF curve for this ROI.")
             return
+        self.current_curve = curve
 
         mask_path = self.mask_path_for(self.current_record)
         tumor_mask_path = self.tumor_mask_path_for(self.current_record)
@@ -1449,7 +1497,7 @@ class AIFArtistWidget(QWidget):
         return output_directory_for(self.output_root, record) / f"{output_stem_for(record, self.rater_name)}_mask.nii.gz"
 
     def tumor_mask_path_for(self, record: ImageRecord) -> Path:
-        return output_directory_for(self.output_root, record) / f"{output_stem_for_label(record, self.rater_name, TUMOR_LABEL_NAME)}_mask.nii.gz"
+        return tumor_mask_path_for_record(self.output_root, record, self.rater_name)
 
     def timeseries_path_for(self, record: ImageRecord) -> Path:
         return output_directory_for(self.output_root, record) / f"{output_stem_for(record, self.rater_name)}_mask.tsv"
@@ -1528,5 +1576,8 @@ def run_artist(
         root_widget.setSizes([880, 560])
     QTimer.singleShot(0, lambda: widget.load_record(widget.current_index))
     napari.run()
+    # The dock widget's closeEvent isn't guaranteed to fire when the napari window closes,
+    # so make sure queued background saves finish before the process exits.
+    widget.save_thread_pool.waitForDone()
 
 

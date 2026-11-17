@@ -13,7 +13,7 @@ import pandas as pd
 from nibabel.orientations import apply_orientation, io_orientation, ornt_transform
 
 
-SOURCE_IMAGE_SUFFIXES = ("_DCE.nii", "_DCE.nii.gz")
+SOURCE_IMAGE_SUFFIXES = ("desc-hmc_DCE.nii", "desc-hmc_DCE.nii.gz")
 MASK_LABEL_VARIANTS = ("AIF", "aif")
 FLAG_REASON_OPTIONS = ("Poor AIF", "Missing baseline", "Bad data")
 DEFAULT_2D_ORDER = (1, 2, 0)
@@ -105,6 +105,11 @@ def prepare_record_for_display(
             )
         existing_mask = np.asarray(mask, dtype=np.uint8)
         existing_steady_state_end_index = load_steady_state_index_from_mask_path(mask_path)
+        existing_mask = merge_existing_tumor_mask(
+            existing_mask,
+            tumor_mask_path_for_record(output_root, record, rater_name),
+            source_to_display,
+        )
 
     return LoadedRecord(
         record=record,
@@ -184,6 +189,33 @@ def load_existing_roi_mask(mask_path: Path) -> np.ndarray:
     return np.where(mask > 1, 1, mask).astype(np.uint8, copy=False) if "label-aif" in mask_path.name.casefold() else mask
 
 
+def merge_existing_tumor_mask(
+    display_labels: np.ndarray,
+    tumor_mask_path: Path,
+    source_to_display: np.ndarray,
+) -> np.ndarray:
+    """Overlay a previously saved tumor mask onto display labels as TUMOR_LABEL_VALUE.
+
+    AIF voxels take precedence where the two masks overlap.
+    """
+    if not tumor_mask_path.exists():
+        return display_labels
+    tumor_mask = reorient_spatial_array(
+        normalize_spatial_mask_data(
+            np.asarray(nib.load(str(tumor_mask_path)).get_fdata(), dtype=np.uint8),
+            tumor_mask_path.name,
+        ),
+        source_to_display,
+    )
+    if tumor_mask.shape != display_labels.shape:
+        raise ValueError(
+            f"Existing tumor ROI shape {tumor_mask.shape} does not match image shape {display_labels.shape}."
+        )
+    merged = np.array(display_labels, dtype=np.uint8, copy=True)
+    merged[(tumor_mask > 0) & (merged == 0)] = TUMOR_LABEL_VALUE
+    return merged
+
+
 def normalize_dynamic_image_data(data: np.ndarray, image_name: str) -> np.ndarray:
     squeezed = np.squeeze(data)
     if squeezed.ndim == 3:
@@ -221,8 +253,13 @@ def write_aif_outputs(request: SaveRequest) -> None:
 
     tumor_mask = request.tumor_mask
     tumor_mask_path = request.tumor_mask_path
-    if tumor_mask is not None and tumor_mask_path is not None and int(tumor_mask.sum()) > 0:
-        write_mask(tumor_mask, request.affine, request.header, tumor_mask_path)
+    if tumor_mask is not None and tumor_mask_path is not None:
+        if int(tumor_mask.sum()) > 0:
+            write_mask(tumor_mask, request.affine, request.header, tumor_mask_path)
+        elif tumor_mask_path.exists():
+            # The tumor label was erased on a reopened case; drop the stale file so it
+            # does not contradict TumorROIVoxelCount in the metadata.
+            tumor_mask_path.unlink()
 
     metadata = {
         "InputImage": request.image_path,
@@ -311,6 +348,18 @@ def mask_path_for_record(output_root: Path, record: ImageRecord, rater_name: str
     return output_directory_for(output_root, record) / f"{output_stem_for(record, rater_name)}_mask.nii.gz"
 
 
+def tumor_mask_path_for_record(output_root: Path, record: ImageRecord, rater_name: str) -> Path:
+    return (
+        output_directory_for(output_root, record)
+        / f"{output_stem_for_label(record, rater_name, TUMOR_LABEL_NAME)}_mask.nii.gz"
+    )
+
+
+def record_identity(record: ImageRecord) -> tuple[str, str | None, str]:
+    """Location-independent key for an image: subject, session, and output entity stem."""
+    return (record.subject, record.session, output_entity_stem(record.entity_stem))
+
+
 def flagged_csv_path_for(output_root: Path, rater_name: str) -> Path:
     rater_fragment = rater_stem_fragment(rater_name)
     return output_root / (f"{rater_fragment}_flags.csv" if rater_fragment else "flags.csv")
@@ -322,6 +371,15 @@ def load_flagged_image_paths(output_root: Path, rater_name: str) -> set[str]:
         return set()
     with csv_path.open(newline="", encoding="utf-8") as csv_file:
         return {row["img"].strip() for row in csv.DictReader(csv_file) if (row.get("img") or "").strip()}
+
+
+def load_flagged_identities(output_root: Path, rater_name: str) -> set[tuple[str, str | None, str]]:
+    """Flagged images keyed by BIDS identity, so flags still match when the dataset
+    is mounted at a different absolute path on another machine."""
+    return {
+        record_identity(parse_bids_record(Path(image_path.replace("\\", "/"))))
+        for image_path in load_flagged_image_paths(output_root, rater_name)
+    }
 
 
 def append_flagged_record(output_root: Path, record: ImageRecord, rater_name: str, reason: str) -> None:
@@ -340,10 +398,11 @@ def mask_path_variants_for_record(
     rater_name: str,
 ) -> tuple[Path, ...]:
     output_directory = output_directory_for(output_root, record)
-    rater_fragment = rater_stem_fragment(rater_name)
-    stem_parts = [record.entity_stem, *([rater_fragment] if rater_fragment else [])]
+    rater_parts = [rater_fragment] if (rater_fragment := rater_stem_fragment(rater_name)) else []
+    entity_stems = tuple(dict.fromkeys((output_entity_stem(record.entity_stem), record.entity_stem)))
     return tuple(
-        output_directory / f"{'_'.join((*stem_parts, f'label-{label_variant}'))}_mask.nii.gz"
+        output_directory / f"{'_'.join((entity_stem, *rater_parts, f'label-{label_variant}'))}_mask.nii.gz"
+        for entity_stem in entity_stems
         for label_variant in MASK_LABEL_VARIANTS
     )
 
@@ -361,11 +420,13 @@ def filter_completed_records(
     rater_name: str,
     include_completed: bool,
 ) -> list[ImageRecord]:
-    flagged_images = load_flagged_image_paths(output_root, rater_name)
+    flagged_paths = load_flagged_image_paths(output_root, rater_name)
+    flagged_identities = load_flagged_identities(output_root, rater_name)
     return [
         record
         for record in records
-        if str(record.image_path) not in flagged_images
+        if str(record.image_path) not in flagged_paths
+        and record_identity(record) not in flagged_identities
         and (include_completed or not existing_mask_path_for_record(output_root, record, rater_name).exists())
     ]
 

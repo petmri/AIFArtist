@@ -29,7 +29,8 @@ def quality_peak(y_pred):
     return (1 / (1 + np.e**(-3.5*peak_ratio+7.5)))*(100/0.4499714351078607)
 
 def quality_tail(y_pred):
-    end_idx = int(len(y_pred) * 0.2)
+    # Last 20% of the curve, but always at least one point (y[-0:] would be the whole array).
+    end_idx = max(int(len(y_pred) * 0.2), 1)
     end_mean = custom_mean(y_pred[-end_idx:])
     quality = (1 - (end_mean / (1.1 * custom_mean(y_pred))) ** 2)
     return quality * (100 / 0.33436023529043213)
