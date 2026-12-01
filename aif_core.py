@@ -242,7 +242,8 @@ def load_steady_state_index_from_mask_path(mask_path: Path) -> int | None:
         return None
     try:
         value = json.loads(metadata_path.read_text()).get(STEADY_STATE_JSON_KEY)
-        return None if value is None else int(value)
+        # Stored 1-based (as in ROCKETSHIP); convert to a 0-based array index.
+        return None if value is None else int(value) - 1
     except (OSError, ValueError, TypeError, json.JSONDecodeError):
         return None
 
@@ -271,7 +272,10 @@ def write_aif_outputs(request: SaveRequest) -> None:
         "Created": datetime.now(timezone.utc).isoformat(),
         "SoftwareName": "AIFArtist",
         "SoftwareVersion": "0.1.0",
-        STEADY_STATE_JSON_KEY: request.steady_state_end_index,
+        # Stored 1-based (as in ROCKETSHIP); the in-memory index is 0-based.
+        STEADY_STATE_JSON_KEY: (
+            None if request.steady_state_end_index is None else request.steady_state_end_index + 1
+        ),
     }
     if tumor_mask is not None and tumor_mask_path is not None:
         metadata["TumorROIVoxelCount"] = int(tumor_mask.sum())
@@ -279,7 +283,7 @@ def write_aif_outputs(request: SaveRequest) -> None:
             metadata["TumorMaskFile"] = tumor_mask_path.name
 
     if request.write_sidecars:
-        pd.DataFrame({"time_index": np.arange(request.curve.size), "mean_signal": request.curve}).to_csv(
+        pd.DataFrame({"time_index": np.arange(1, request.curve.size + 1), "mean_signal": request.curve}).to_csv(
             request.tsv_path, sep="\t", index=False
         )
         metadata["CurveFile"] = request.tsv_path.name

@@ -61,13 +61,13 @@ By default, outputs are written to `./derivatives/AIFArtist`. Use `--output-root
 By default, outputs are written under `./derivatives/AIFArtist`. For each annotated image, the tool writes:
 
 - `*_desc-raterXX_label-AIF_mask.nii.gz`: saved 3D ROI mask (binary union of the AIF label(s) chosen at save time).
-- `*_desc-raterXX_label-AIF_mask.json`: metadata including rater, source image, shape, voxel count, selected AIF labels, and the steady-state end timepoint (`SteadyStateEndTimeIndex`).
+- `*_desc-raterXX_label-AIF_mask.json`: metadata including rater, source image, shape, voxel count, selected AIF labels, and the steady-state end timepoint (`SteadyStateEndTimeIndex`, 1-based to match ROCKETSHIP).
 - `*_desc-raterXX_label-Tumor_mask.nii.gz`: tumor mask, only when label 6 was painted.
 - `desc-raterXX_flags.csv`: per-rater flag log with `img` and `reason` columns for flagged images.
 
 If `--write-sidecars` is provided, the tool also writes:
 
-- `*_desc-raterXX_label-AIF_mask.tsv`: mean signal over time within the saved ROI.
+- `*_desc-raterXX_label-AIF_mask.tsv`: mean signal over time within the saved ROI (`time_index` is 1-based).
 
 The derivative root also gets a `dataset_description.json` file.
 
@@ -77,7 +77,7 @@ The derivative root also gets a `dataset_description.json` file.
 - The app opens at the first remaining queue item unless `--include-completed` is provided, in which case `--start-index` applies directly to the full queue.
 - If a saved ROI already exists for that rater and image, it is loaded automatically for editing, along with any saved tumor mask (as label 6). The saved AIF mask is binary, so it reopens as label 1.
 - When saving with more than one AIF label painted, a dialog asks which label(s) form the final AIF; the label with the highest AIFitness score is preselected.
-- Click on any curve plot to mark the steady-state end timepoint; it is stored in the JSON metadata.
+- Click on any curve plot to mark the steady-state end timepoint; it is stored in the JSON metadata. Timepoints are numbered from 1 throughout the UI and outputs.
 - Use the `Flag + Skip` button to mark the current image as `Poor AIF`, `Missing baseline`, or `Bad data`, append that decision to the per-rater flags CSV, and move straight to the next queue item. Flags are matched by subject, session, and BIDS entities, so they still apply if the dataset is mounted at a different path.
 - Changing the rater in the Session panel changes where outputs are saved, but the queue still reflects the completed and flagged images of the rater given at launch. Restart to re-filter the queue for a different rater.
 - The queue discovery step filters down to 4D `desc-hmc_DCE.nii` and `desc-hmc_DCE.nii.gz` images anywhere under the provided inputs, including derivative datasets.

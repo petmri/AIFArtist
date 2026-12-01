@@ -186,8 +186,9 @@ class CurveCanvas(FigureCanvasQTAgg):
                     if curve_labels is None
                     else curve_labels.get(label_value, f"Label {label_value}")
                 )
-                timepoints = np.arange(curve.size)
-                max_timepoint = max(max_timepoint, int(curve.size - 1))
+                # Timepoints are displayed 1-based to match the saved metadata.
+                timepoints = np.arange(1, curve.size + 1)
+                max_timepoint = max(max_timepoint, int(curve.size))
                 self.axes.plot(
                     timepoints,
                     curve,
@@ -197,14 +198,14 @@ class CurveCanvas(FigureCanvasQTAgg):
                 )
                 self.axes.scatter(timepoints, curve, s=18, color=color)
             if steady_state_end_index is not None:
-                steady_state_index = int(np.clip(steady_state_end_index, 0, max_timepoint))
+                steady_state_timepoint = int(np.clip(steady_state_end_index + 1, 1, max_timepoint))
                 self.axes.axvline(
-                    x=steady_state_index,
+                    x=steady_state_timepoint,
                     color="black",
                     linestyle="--",
                     linewidth=1.5,
                     alpha=0.8,
-                    label=f"Steady state end ({steady_state_index})",
+                    label=f"Steady state end ({steady_state_timepoint})",
                 )
             self.axes.legend(loc="best")
         self.draw_idle()
@@ -412,9 +413,10 @@ class AIFArtistWidget(QWidget):
         self.frame_slider.setMinimum(0)
         self.frame_slider.valueChanged.connect(self._on_frame_changed)
         self.frame_spinbox = QSpinBox()
-        self.frame_spinbox.setMinimum(0)
-        self.frame_spinbox.valueChanged.connect(self.frame_slider.setValue)
-        self.frame_slider.valueChanged.connect(self.frame_spinbox.setValue)
+        # The slider holds the 0-based frame index; the spinbox shows it 1-based.
+        self.frame_spinbox.setMinimum(1)
+        self.frame_spinbox.valueChanged.connect(lambda value: self.frame_slider.setValue(value - 1))
+        self.frame_slider.valueChanged.connect(lambda value: self.frame_spinbox.setValue(value + 1))
         slider_row.addWidget(self.frame_slider)
         slider_row.addWidget(self.frame_spinbox)
         frame_layout.addLayout(slider_row)
@@ -637,9 +639,10 @@ class AIFArtistWidget(QWidget):
         frame_count = int(self.current_data.shape[-1])
         if frame_count <= 0:
             return
-        clicked_index = int(np.clip(np.rint(event.xdata), 0, frame_count - 1))
+        # The plot's x-axis is 1-based; convert back to a 0-based array index.
+        clicked_index = int(np.clip(np.rint(event.xdata) - 1, 0, frame_count - 1))
         self.steady_state_end_index = clicked_index
-        self._set_status(f"Steady state end set to timepoint {clicked_index}.")
+        self._set_status(f"Steady state end set to timepoint {clicked_index + 1}.")
         self._refresh_curve()
 
     def _jump_to_first_unsaved(self, requested_index: int) -> None:
@@ -785,9 +788,9 @@ class AIFArtistWidget(QWidget):
         self.frame_slider.blockSignals(True)
         self.frame_spinbox.blockSignals(True)
         self.frame_slider.setMaximum(0)
-        self.frame_spinbox.setMaximum(0)
+        self.frame_spinbox.setMaximum(1)
         self.frame_slider.setValue(0)
-        self.frame_spinbox.setValue(0)
+        self.frame_spinbox.setValue(1)
         self.frame_slider.blockSignals(False)
         self.frame_spinbox.blockSignals(False)
         if self.image_layer is not None:
@@ -833,9 +836,9 @@ class AIFArtistWidget(QWidget):
         self.frame_slider.blockSignals(True)
         self.frame_spinbox.blockSignals(True)
         self.frame_slider.setMaximum(frame_count - 1)
-        self.frame_spinbox.setMaximum(frame_count - 1)
+        self.frame_spinbox.setMaximum(frame_count)
         self.frame_slider.setValue(default_frame)
-        self.frame_spinbox.setValue(default_frame)
+        self.frame_spinbox.setValue(default_frame + 1)
         self.frame_slider.blockSignals(False)
         self.frame_spinbox.blockSignals(False)
 
@@ -893,7 +896,7 @@ class AIFArtistWidget(QWidget):
         self.queue_total_label.setText(f"/ {len(self.records)}")
         self.file_label.setText(str(record.image_path))
         self._set_status(
-            f"Loaded frame {default_frame} with the largest increase in average signal intensity, "
+            f"Loaded frame {default_frame + 1} with the largest increase in average signal intensity, "
             "coronal view, and voxel spacing "
             f"{self.current_spacing[0]:.2f} x {self.current_spacing[1]:.2f} x {self.current_spacing[2]:.2f} mm."
         )
